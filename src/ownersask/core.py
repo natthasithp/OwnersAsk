@@ -16,11 +16,17 @@ from .budget import KeyBudget, key_budget
 from .config import Route, Settings, route
 from .packet import build_packet
 from .store import FINAL, Store
-from .worker import ModelCaller, run_job
+from .worker import ModelCaller, fail_job, run_job
 
 log = logging.getLogger("ownersask")
 
 Verdict = Literal["good", "poor"]
+
+#: Smallest packet cap accepted: job facts (id, status, model, cost) are never
+#: dropped, so a packet cannot shrink below a few hundred characters.
+MIN_PACKET_CAP = 500
+#: Longest task_type or model name accepted; they are echoed in every packet.
+NAME_CAP = 64
 
 
 class OwnersAsk:
@@ -33,6 +39,8 @@ class OwnersAsk:
 
     def __init__(self, settings: Optional[Settings] = None, *, inline_worker: bool = True) -> None:
         self.settings = settings or Settings.from_env()
+        if self.settings.packet_cap < MIN_PACKET_CAP:
+            raise ValueError(f"packet_cap must be at least {MIN_PACKET_CAP}, got {self.settings.packet_cap}")
         self.store = Store(self.settings.db_path)
         self.inline_worker = inline_worker
         self._caller: Optional[ModelCaller] = None
@@ -49,16 +57,26 @@ class OwnersAsk:
     def _run(self, job_id: str) -> None:
         self.run(job_id)
 
+    def _execute(self, job: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if job is None:
+            return None
+        try:
+            caller = self.caller
+        except Exception as exc:  # a bad setting fails the job, never strands it
+            return fail_job(self.store, self.settings, job, f"{type(exc).__name__}: {exc}")
+        return run_job(self.store, caller, job)
+
+    def _reap(self) -> None:
+        self.store.reap_stale(self.settings.timeout_s * 2 + 60)
+
     def run(self, job_id: str) -> Optional[dict[str, Any]]:
         """Run one queued job in the current thread. None if it was not queued."""
-        job = self.store.claim(job_id)
-        return run_job(self.store, self.caller, job) if job else None
+        return self._execute(self.store.claim(job_id))
 
     def run_next(self) -> Optional[dict[str, Any]]:
         """Claim and run the oldest queued job. Returns its packet, or None."""
-        self.store.reap_stale(self.settings.timeout_s * 2 + 60)
-        job = self.store.claim()
-        return run_job(self.store, self.caller, job) if job else None
+        self._reap()
+        return self._execute(self.store.claim())
 
     # -- caller side ----------------------------------------------------
     def route(self, task_type: str, model: Optional[str] = None) -> Route:
@@ -88,15 +106,20 @@ class OwnersAsk:
             refusal = f"ask is {len(ask)} characters; the cap is {s.ask_cap}. Split the task."
         elif len(context) > s.context_cap:
             refusal = f"context is {len(context)} characters; the cap is {s.context_cap}."
+        elif len(task_type) > NAME_CAP:
+            refusal = f"task_type is {len(task_type)} characters; the cap is {NAME_CAP}."
+        elif len(r.model) > NAME_CAP:
+            refusal = f"model is {len(r.model)} characters; the cap is {NAME_CAP}."
         with logfire.span("ownersask submit {task_type}", task_type=task_type, model=r.model):
             if refusal:
+                tt, mdl, why = task_type[:NAME_CAP], r.model[:NAME_CAP], r.reason[: NAME_CAP * 2]
                 job_id = self.store.add(
-                    task_type=task_type, ask=ask[: s.ask_cap], context="", model=r.model,
-                    route_reason=r.reason, status="refused", error=refusal,
+                    task_type=tt, ask=ask[: s.ask_cap], context="", model=mdl,
+                    route_reason=why, status="refused", error=refusal,
                 )
                 packet = build_packet(
-                    job_id=job_id, status="refused", task_type=task_type, model=r.model,
-                    route_reason=r.reason, error=refusal, cap=s.packet_cap,
+                    job_id=job_id, status="refused", task_type=tt, model=mdl,
+                    route_reason=why, error=refusal, cap=s.packet_cap,
                 )
                 self.store.finish(job_id, status="refused", packet=packet, error=refusal)
                 return packet
@@ -110,6 +133,7 @@ class OwnersAsk:
     def status(self, job_id: str, *, wait_s: float = 0.0) -> dict[str, Any]:
         """Return the job's packet, waiting up to ``wait_s`` (capped) for it to finish."""
         deadline = time.monotonic() + max(0.0, min(wait_s, self.settings.wait_max_s))
+        self._reap()  # a job whose worker died must not read as running forever
         while True:
             job = self.store.get(job_id)
             if job is None:

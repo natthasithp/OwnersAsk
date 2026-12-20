@@ -257,3 +257,108 @@ def test_settings_from_env(monkeypatch, tmp_path):
     assert s.packet_cap == 2000
     with pytest.raises(TypeError):
         Settings.from_env(no_such_setting=1)
+
+
+# -- edge cases found by the second review ---------------------------------
+
+
+def _age_running_jobs(settings, seconds):
+    import sqlite3
+
+    with sqlite3.connect(settings.db_path) as c:
+        c.execute("UPDATE jobs SET started_at = started_at - ? WHERE status = 'running'", (seconds,))
+
+
+def test_status_reaps_job_stuck_running(settings):
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("stuck", wait_s=0)
+    assert oa.store.claim(p["job_id"]) is not None
+    _age_running_jobs(settings, settings.timeout_s * 2 + 120)
+    packet = oa.status(p["job_id"])
+    assert packet["status"] == "timed_out"
+    assert oa.store.get(p["job_id"])["status"] == "timed_out"
+
+
+def test_status_leaves_fresh_running_job_alone(settings):
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("busy", wait_s=0)
+    assert oa.store.claim(p["job_id"]) is not None
+    assert oa.status(p["job_id"])["status"] == "running"
+
+
+def test_bad_config_fails_job_instead_of_raising(settings, fake):
+    settings.instructor_mode = "bogus"
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("anything", wait_s=0)
+    packet = oa.run_next()
+    assert packet is not None and packet["status"] == "failed"
+    assert "instructor_mode" in packet["error"]
+    assert oa.store.get(p["job_id"])["status"] == "failed"
+
+
+def test_bad_config_inline_worker_does_not_strand_job(settings, fake):
+    settings.instructor_mode = "bogus"
+    oa = OwnersAsk(settings)
+    p = oa.submit("anything", wait_s=5)
+    assert p["status"] == "failed"
+    assert "instructor_mode" in p["error"]
+
+
+def test_finalisation_error_still_ends_job(settings, fake, monkeypatch):
+    import ownersask.worker as worker
+
+    real = worker.build_packet
+    calls = {"n": 0}
+
+    def flaky(**kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("packet build broke")
+        return real(**kw)
+
+    monkeypatch.setattr(worker, "build_packet", flaky)
+    fake.script.append({"reply": OK_REPLY})
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("anything", wait_s=0)
+    packet = oa.run_next()
+    assert packet["status"] == "failed"
+    assert "packet build broke" in packet["error"]
+    assert oa.store.get(p["job_id"])["status"] == "failed"
+
+
+@pytest.mark.parametrize("field", ["task_type", "model"])
+def test_long_task_type_or_model_is_refused_and_capped(settings, field):
+    settings.packet_cap = 700
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("anything", wait_s=0, **{field: "x" * 5000})
+    assert p["status"] == "refused"
+    assert field in p["error"]
+    assert len(json.dumps(p, ensure_ascii=False)) <= 700
+
+
+def test_packet_cap_has_a_floor(settings):
+    settings.packet_cap = 300
+    with pytest.raises(ValueError, match="packet_cap"):
+        OwnersAsk(settings)
+
+
+def test_still_running_packet_fits_the_cap(settings):
+    settings.packet_cap = 500
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("anything", task_type="t" * 64, wait_s=0)
+    assert p["status"] == "queued"
+    assert len(json.dumps(p, ensure_ascii=False)) <= 500
+
+
+def test_non_json_reply_gives_a_readable_error(oa, fake):
+    fake.script += [{"raw": "hello there"}, {"raw": "still not json"}]
+    p = oa.submit("anything")
+    assert p["status"] == "failed"
+    assert not p["error"].startswith("StopIteration")
+    assert "schema" in p["error"]
+
+
+def test_context_cap_from_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("OWNERSASK_CONTEXT_CAP", "20000")
+    s = Settings.from_env(db_path=str(tmp_path / "x.db"))
+    assert s.context_cap == 20000

@@ -17,6 +17,7 @@ import httpx
 import instructor
 import logfire
 import openai
+from instructor.core.exceptions import InstructorRetryException
 
 from .budget import is_budget_refusal
 from .config import Settings
@@ -128,22 +129,34 @@ def run_job(store: Store, caller: ModelCaller, job: dict[str, Any]) -> dict[str,
                 status, error = "refused", "daily budget exceeded on the LiteLLM key"
             elif isinstance(root, (openai.APITimeoutError, httpx.TimeoutException)):
                 status, error = "timed_out", f"model call exceeded {s.timeout_s:g}s"
+            elif isinstance(exc, InstructorRetryException) and not isinstance(root, openai.APIError):
+                detail = "reply was not valid JSON" if isinstance(root, StopIteration) else f"{type(root).__name__}: {root}"
+                status, error = "failed", f"model reply did not match the packet schema: {detail}"[:500]
             else:
                 status, error = "failed", f"{type(root).__name__}: {root}"[:500]
             log.warning("ownersask: job %s ended %s: %s", job["id"], status, error)
-        packet = build_packet(
-            job_id=job["id"],
-            status=status,
-            task_type=job["task_type"],
-            model=job["model"],
-            route_reason=job["route_reason"],
-            reply=reply,
-            allowed_draft_tools=s.allowed_draft_tools,
-            cost_usd=cost,
-            elapsed_s=time.time() - started,
-            error=error,
-            cap=s.packet_cap,
-        )
+        try:
+            packet = build_packet(
+                job_id=job["id"],
+                status=status,
+                task_type=job["task_type"],
+                model=job["model"],
+                route_reason=job["route_reason"],
+                reply=reply,
+                allowed_draft_tools=s.allowed_draft_tools,
+                cost_usd=cost,
+                elapsed_s=time.time() - started,
+                error=error,
+                cap=s.packet_cap,
+            )
+        except Exception as exc:  # a broken reply must not strand the job as running
+            log.warning("ownersask: job %s packet build failed: %s", job["id"], type(exc).__name__)
+            status, error = "failed", f"packet build failed: {type(exc).__name__}: {exc}"[:500]
+            packet = build_packet(
+                job_id=job["id"], status=status, task_type=job["task_type"], model=job["model"],
+                route_reason=job["route_reason"], cost_usd=cost, elapsed_s=time.time() - started,
+                error=error, cap=s.packet_cap,
+            )
         span.set_attributes(
             {
                 "status": status,
@@ -155,4 +168,16 @@ def run_job(store: Store, caller: ModelCaller, job: dict[str, Any]) -> dict[str,
             }
         )
     store.finish(job["id"], status=status, packet=packet, error=error, cost_usd=cost, trace_ctx=trace_ctx)
+    return packet
+
+
+def fail_job(store: Store, settings: Settings, job: dict[str, Any], error: str) -> dict[str, Any]:
+    """End a claimed job as failed without calling the model (e.g. a bad setting)."""
+    error = error[:500]
+    log.warning("ownersask: job %s failed before the model call: %s", job["id"], error)
+    packet = build_packet(
+        job_id=job["id"], status="failed", task_type=job["task_type"], model=job["model"],
+        route_reason=job["route_reason"], error=error, cap=settings.packet_cap,
+    )
+    store.finish(job["id"], status="failed", packet=packet, error=error)
     return packet

@@ -108,11 +108,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             packet = oa.run(packet["job_id"]) or oa.status(packet["job_id"])
         _print(packet)
         return 0 if packet["status"] in ("ok", "queued") else 1
-    if args.cmd == "status":
-        _print(oa.status(args.job_id, wait_s=args.wait))
-        return 0
-    if args.cmd == "rate":
-        _print(oa.rate(args.job_id, args.verdict, args.reason))
+    if args.cmd in ("status", "rate"):
+        try:
+            if args.cmd == "status":
+                _print(oa.status(args.job_id, wait_s=args.wait))
+            else:
+                _print(oa.rate(args.job_id, args.verdict, args.reason))
+        except KeyError:
+            print(f"ownersask: no job {args.job_id!r}", file=sys.stderr)
+            return 2
         return 0
     if args.cmd == "report":
         rep = oa.report(args.days)

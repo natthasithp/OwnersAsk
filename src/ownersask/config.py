@@ -109,6 +109,7 @@ class Settings:
         s.timeout_s = _env_float("OWNERSASK_TIMEOUT_S", s.timeout_s)
         s.wait_max_s = _env_float("OWNERSASK_WAIT_MAX_S", s.wait_max_s)
         s.ask_cap = _env_int("OWNERSASK_ASK_CAP", s.ask_cap)
+        s.context_cap = _env_int("OWNERSASK_CONTEXT_CAP", s.context_cap)
         s.packet_cap = _env_int("OWNERSASK_PACKET_CAP", s.packet_cap)
         routes = os.environ.get("OWNERSASK_ROUTES")
         if routes:

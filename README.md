@@ -49,7 +49,9 @@ decision and the draft-only gates.
 - `status` is one of `queued`, `running`, `ok`, `failed`, `timed_out`, `refused`.
 - The whole packet is capped (`packet_cap`, 3,500 characters of JSON by default). Over the cap, text fields
   are shortened step by step, then draft arguments, drafts and evidence are dropped, and the answer is cut
-  last; `truncated` says it happened. Job facts (id, status, model, cost) are never dropped.
+  last; `truncated` says it happened. Job facts (id, status, model, cost) are never dropped, so the cap has a
+  floor: `packet_cap` must be at least 500, and `task_type` and `model` names longer than 64 characters are
+  refused. The cap counts characters of `json.dumps(packet, ensure_ascii=False)`; escaped JSON is longer.
 - `cost_usd` is what LiteLLM reports for the call (summed across schema retries).
 
 ### Draft-only, by construction
@@ -175,6 +177,14 @@ calls `logfire.configure(send_to_logfire="if-token-present", service_name="owner
 only when `LOGFIRE_TOKEN` is set. Each job is one span (`ownersask job {task_type} on {model}`) with the job id,
 route and outcome; a rating is logged later inside that same trace with `gen_ai.evaluation.*` attributes, so a poor
 rating sits next to the call that earned it. Set `instrument_openai=True` to also trace the raw model calls.
+Used as a library without `logfire.configure()`, Logfire prints a `LogfireNotConfiguredWarning` once; call
+`logfire.configure(send_to_logfire=False)` to silence it.
+
+## Jobs that never finish
+
+A job left `running` longer than `2 × timeout_s + 60` seconds (its worker process died) is marked
+`timed_out` the next time anyone calls `status` or the worker picks up a job. A setting the worker cannot
+use (for example a bad `OWNERSASK_MODE`) ends the job as `failed` with the reason in `error`.
 
 ## Settings
 
@@ -189,7 +199,8 @@ rating sits next to the call that earned it. Set `instrument_openai=True` to als
 | `OWNERSASK_TIMEOUT_S` | `120` | per-job model timeout |
 | `OWNERSASK_WAIT_MAX_S` | `50` | longest a `submit` / `status` call waits |
 | `OWNERSASK_ASK_CAP` | `4000` | longest accepted task text (longer = refused, split it) |
-| `OWNERSASK_PACKET_CAP` | `3500` | packet size cap in characters |
+| `OWNERSASK_CONTEXT_CAP` | `12000` | longest accepted context (longer = refused) |
+| `OWNERSASK_PACKET_CAP` | `3500` | packet size cap in characters (minimum 500) |
 | `OWNERSASK_ALLOWED_DRAFT_TOOLS` | any | comma-separated tools a draft may name |
 
 ## How this differs

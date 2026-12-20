@@ -89,3 +89,12 @@ def test_mcp_server_tools(oa, fake):
     assert tools == {"ask", "status", "rate", "report"}
     text = json.dumps(result, default=str)
     assert "ok" in text and "invoice total" in text
+
+
+@pytest.mark.parametrize("argv", [("status", "nojob"), ("rate", "nojob", "good")])
+def test_cli_unknown_job_is_a_clean_error(env, capsys, argv):
+    code = cli.main(list(argv))
+    cap = capsys.readouterr()
+    assert code == 2
+    assert "no job 'nojob'" in cap.err
+    assert "Traceback" not in cap.err + cap.out
