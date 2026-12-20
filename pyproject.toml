@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ownersask"
+version = "0.1.0"
+description = "Hand off whole tasks to a cheaper model and get a capped, draft-only packet back."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Natthasith Pongpetch", email = "natthasithp@users.noreply.github.com" }]
+keywords = ["ai-agents", "delegation", "llm", "litellm", "cost-control", "human-in-the-loop", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "instructor>=1.6",
+    "logfire>=3.0",
+    "openai>=1.40",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.2"]
+test = ["pytest>=8"]
+
+[project.scripts]
+ownersask = "ownersask.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/natthasithp/OwnersAsk"
+Source = "https://github.com/natthasithp/OwnersAsk"
+Issues = "https://github.com/natthasithp/OwnersAsk/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
