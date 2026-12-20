@@ -362,3 +362,12 @@ def test_context_cap_from_env(monkeypatch, tmp_path):
     monkeypatch.setenv("OWNERSASK_CONTEXT_CAP", "20000")
     s = Settings.from_env(db_path=str(tmp_path / "x.db"))
     assert s.context_cap == 20000
+
+
+@pytest.mark.parametrize("field", ["task_type", "model"])
+def test_long_name_refusal_fits_the_cap_floor(settings, field):
+    settings.packet_cap = 500
+    oa = OwnersAsk(settings, inline_worker=False)
+    p = oa.submit("anything", wait_s=0, **{field: "x" * 5000})
+    assert p["status"] == "refused"
+    assert len(json.dumps(p, ensure_ascii=False)) <= 500

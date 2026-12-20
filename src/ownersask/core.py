@@ -112,7 +112,7 @@ class OwnersAsk:
             refusal = f"model is {len(r.model)} characters; the cap is {NAME_CAP}."
         with logfire.span("ownersask submit {task_type}", task_type=task_type, model=r.model):
             if refusal:
-                tt, mdl, why = task_type[:NAME_CAP], r.model[:NAME_CAP], r.reason[: NAME_CAP * 2]
+                tt, mdl, why = task_type[:NAME_CAP], r.model[:NAME_CAP], r.reason[:NAME_CAP]
                 job_id = self.store.add(
                     task_type=tt, ask=ask[: s.ask_cap], context="", model=mdl,
                     route_reason=why, status="refused", error=refusal,
