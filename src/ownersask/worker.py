@@ -15,14 +15,14 @@ from typing import Any, Optional
 
 import httpx
 import instructor
-import logfire
 import openai
 from instructor.core.exceptions import InstructorRetryException
 
 from .budget import is_budget_refusal
 from .config import Settings
 from .packet import WorkerReply, build_packet
-from .store import Store
+from .store import JobStore
+from .tracing import tracer
 
 log = logging.getLogger("ownersask")
 
@@ -74,8 +74,8 @@ class ModelCaller:
             max_retries=0,
             http_client=httpx.Client(event_hooks={"response": [self.costs]}),
         )
-        if settings.instrument_openai:
-            logfire.instrument_openai(self.raw)
+        if settings.instrument_openai and settings.tracing:
+            tracer(True).instrument_openai(self.raw)
         self.client = instructor.from_openai(self.raw, mode=_mode(settings.instructor_mode))
 
     def call(self, model: str, ask: str, context: str, task_type: str) -> tuple[WorkerReply, Optional[float]]:
@@ -107,19 +107,20 @@ def _unwrap(exc: BaseException) -> BaseException:
     return exc
 
 
-def run_job(store: Store, caller: ModelCaller, job: dict[str, Any]) -> dict[str, Any]:
+def run_job(store: JobStore, caller: ModelCaller, job: dict[str, Any]) -> dict[str, Any]:
     """Run a claimed job to a final status and store its packet."""
     s = caller.settings
     started = time.time()
     status, error, reply, cost = "ok", "", None, None
-    with logfire.span(
+    trace = tracer(s.tracing)
+    with trace.span(
         "ownersask job {task_type} on {model}",
         job_id=job["id"],
         task_type=job["task_type"],
         model=job["model"],
         route_reason=job["route_reason"],
     ) as span:
-        trace_ctx = dict(logfire.get_context())
+        trace_ctx = dict(trace.get_context()) if s.tracing else None
         try:
             reply, cost = caller.call(job["model"], job["ask"], job["context"], job["task_type"])
         except Exception as exc:  # every failure becomes a packet, never a crash
@@ -171,7 +172,7 @@ def run_job(store: Store, caller: ModelCaller, job: dict[str, Any]) -> dict[str,
     return packet
 
 
-def fail_job(store: Store, settings: Settings, job: dict[str, Any], error: str) -> dict[str, Any]:
+def fail_job(store: JobStore, settings: Settings, job: dict[str, Any], error: str) -> dict[str, Any]:
     """End a claimed job as failed without calling the model (e.g. a bad setting)."""
     error = error[:500]
     log.warning("ownersask: job %s failed before the model call: %s", job["id"], error)

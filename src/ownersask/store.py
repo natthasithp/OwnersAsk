@@ -12,7 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Protocol, Union
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -39,6 +39,35 @@ CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
 """
 
 FINAL = ("ok", "failed", "timed_out", "refused")
+
+#: SQLite jobs have string ids; a host's own store may use integers.
+JobId = Union[str, int]
+
+
+class JobStore(Protocol):
+    """What a host's own store must offer. ``Store`` (SQLite) is the default.
+
+    A job is a dict with at least ``id``, ``status``, ``task_type``, ``ask``,
+    ``model``, ``route_reason``, ``error``, ``cost_usd``, ``packet`` (JSON text
+    or a dict), ``rating`` and ``rating_reason``. The built-in worker also needs
+    ``claim`` and ``reap_stale``; a host that passes its own ``runner`` does not.
+    """
+
+    def add(
+        self, *, task_type: str, ask: str, context: str, model: str,
+        route_reason: str, status: str = "queued", error: str = "",
+    ) -> Any: ...
+
+    def get(self, job_id: Any) -> Optional[dict[str, Any]]: ...
+
+    def finish(
+        self, job_id: Any, *, status: str, packet: dict[str, Any], error: str = "",
+        cost_usd: Optional[float] = None, trace_ctx: Optional[dict[str, str]] = None,
+    ) -> None: ...
+
+    def rate(self, job_id: Any, verdict: str, reason: str) -> bool: ...
+
+    def since(self, since_ts: float, until_ts: Optional[float] = None) -> list[dict[str, Any]]: ...
 
 
 class Store:

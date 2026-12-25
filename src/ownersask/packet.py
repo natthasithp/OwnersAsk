@@ -9,7 +9,7 @@ characters, whatever the worker wrote.
 from __future__ import annotations
 
 import json
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,8 @@ DRAFT_NOTE = (
     "Re-issue any you want through your own tools and approval gates."
 )
 TRUNCATED = "…[truncated]"
+#: Text limits tried one after the other until a packet fits its cap.
+SHRINK_STEPS = (800, 400, 160, 60)
 
 
 class Draft(BaseModel):
@@ -101,7 +103,7 @@ def cap_packet(p: dict[str, Any], cap: int) -> dict[str, Any]:
     if _size(p) <= cap:
         return p
     p["truncated"] = True
-    for limit in (800, 400, 160, 60):
+    for limit in SHRINK_STEPS:
         _shrink(p, limit)
         if _size(p) <= cap:
             return p
@@ -132,6 +134,28 @@ def cap_packet(p: dict[str, Any], cap: int) -> dict[str, Any]:
             limit -= max(1, limit // 10)
         else:
             p["answer"] = ""
+    return p
+
+
+def fit_packet(
+    p: dict[str, Any],
+    cap: int,
+    shrink: Callable[[dict[str, Any], int], Any],
+    drops: Sequence[Callable[[dict[str, Any]], Any]] = (),
+) -> dict[str, Any]:
+    """Cap a packet of the host's own shape, in place.
+
+    ``shrink(p, limit)`` shortens the long text for each of ``SHRINK_STEPS``.
+    If that is not enough, each function in ``drops`` removes something and
+    returns True while it has more to remove. Stops as soon as the packet fits.
+    """
+    for limit in SHRINK_STEPS:
+        if _size(p) <= cap:
+            return p
+        shrink(p, limit)
+    for drop in drops:
+        while _size(p) > cap and drop(p):
+            pass
     return p
 
 

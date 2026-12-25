@@ -56,7 +56,7 @@ decision and the draft-only gates.
 
 ### Draft-only, by construction
 
-The worker has no tools. Anything it wants done comes back as a draft with `executed: false`, and the packet's
+The built-in worker has no tools. Anything it wants done comes back as a draft with `executed: false`, and the packet's
 `note` tells the parent to re-issue it through its own gated tools. With `allowed_draft_tools` set, a draft for
 any other tool is dropped and named in `risks`, so a prompt-injected "call delete_everything" never even
 reaches the parent as a ready-made call. OwnersAsk itself never sends, writes or pays for anything.
@@ -180,6 +180,9 @@ rating sits next to the call that earned it. Set `instrument_openai=True` to als
 Used as a library without `logfire.configure()`, Logfire prints a `LogfireNotConfiguredWarning` once; call
 `logfire.configure(send_to_logfire=False)` to silence it.
 
+`Settings(tracing=False)` turns all of this off and never imports Logfire. Logfire also installs a pydantic plugin
+that loads it in every process using pydantic; set `PYDANTIC_DISABLE_PLUGINS=logfire-plugin` if you do not want that.
+
 ## Jobs that never finish
 
 A job left `running` longer than `2 × timeout_s + 60` seconds (its worker process died) is marked
@@ -202,6 +205,32 @@ use (for example a bad `OWNERSASK_MODE`) ends the job as `failed` with the reaso
 | `OWNERSASK_CONTEXT_CAP` | `12000` | longest accepted context (longer = refused) |
 | `OWNERSASK_PACKET_CAP` | `3500` | packet size cap in characters (minimum 500) |
 | `OWNERSASK_ALLOWED_DRAFT_TOOLS` | any | comma-separated tools a draft may name |
+
+## Bring your own job system
+
+By default jobs live in SQLite and run on a background thread. An application that already has a job table and
+workers can plug them in; the waiting, rating, size cap and gap logic stay the package's.
+
+```python
+from ownersask import OwnersAsk, Settings, fit_packet
+
+oa = OwnersAsk(
+    Settings(tracing=False, poll_s=1),
+    store=MyJobs(),        # your table: add, get, finish, rate, since (see ownersask.JobStore)
+    runner=my_queue.push,  # called with the job id; must return at once
+    view=my_packet,        # optional: builds what submit() and status() return from the stored job
+)
+```
+
+- `runner` replaces the built-in worker. Your worker moves the job to `ok`, `failed`, `timed_out` or `refused` in
+  your store. If `runner` raises, the job stays queued. OwnersAsk never times out a job your runner owns.
+- `view` gets the stored job as a dict. Use `fit_packet(packet, cap, shrink, drops)` in it to keep a hard size cap
+  on a packet of your own shape.
+- **The draft-only promise is then yours to keep.** The built-in worker has no tools. If your worker has tools, it
+  must record writes instead of running them; OwnersAsk cannot check that for you.
+- `gap_reasons(job)` lists every reason a job counts as a gap (`gap_of` gives the main one),
+  `count_gaps(jobs, group_by=("task_type", "model"))` counts them, and `unrated(jobs)` names finished jobs nobody
+  rated.
 
 ## How this differs
 

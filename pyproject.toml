@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ownersask"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hand off whole tasks to a cheaper model and get a capped, draft-only packet back."
 readme = "README.md"
 requires-python = ">=3.10"

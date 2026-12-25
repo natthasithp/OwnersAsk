@@ -96,6 +96,8 @@ class Settings:
     allowed_draft_tools: Optional[frozenset[str]] = None
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     instrument_openai: bool = False
+    tracing: bool = True  # False: never import logfire (no spans, no rating logs)
+    poll_s: float = 0.1  # pause between two looks at the store while waiting
 
     @classmethod
     def from_env(cls, **overrides: object) -> "Settings":

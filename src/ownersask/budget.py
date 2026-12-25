@@ -78,6 +78,12 @@ def key_budget(base_url: str, api_key: str, *, timeout_s: float = 30.0) -> KeyBu
     )
 
 
+def is_budget_text(text: str) -> bool:
+    """True when an error text carries LiteLLM's over-budget marker."""
+    low = text.lower()
+    return any(m in low for m in BUDGET_MARKERS)
+
+
 def is_budget_refusal(exc: BaseException) -> bool:
     """True when an OpenAI-client error is LiteLLM refusing an over-budget key.
 
@@ -95,5 +101,4 @@ def is_budget_refusal(exc: BaseException) -> bool:
             parts += [str(err.get("type", "")), str(err.get("message", ""))]
         else:
             parts.append(str(err))
-    text = " ".join(parts).lower()
-    return any(m in text for m in BUDGET_MARKERS)
+    return is_budget_text(" ".join(parts))

@@ -7,16 +7,17 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Literal, Optional
-
-import logfire
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 from . import gaps
 from .budget import KeyBudget, key_budget
 from .config import Route, Settings, route
 from .packet import build_packet
-from .store import FINAL, Store
-from .worker import ModelCaller, fail_job, run_job
+from .store import FINAL, JobId, JobStore, Store
+from .tracing import tracer
+
+if TYPE_CHECKING:  # the worker pulls in instructor and openai: loaded on first use
+    from .worker import ModelCaller
 
 log = logging.getLogger("ownersask")
 
@@ -35,20 +36,44 @@ class OwnersAsk:
     By default each submitted job runs on a background thread in this
     process. Pass ``inline_worker=False`` to only queue jobs and run them
     elsewhere with ``ownersask worker``.
+
+    A host with its own job system can plug it in (all optional):
+
+    - ``store``: any object with the ``JobStore`` methods, instead of SQLite.
+    - ``runner``: called with the job id once the job is stored, instead of the
+      built-in worker. It must start the work and return at once; the host then
+      moves the job to a final status in its store. If it raises, the error is
+      logged and the job stays queued.
+    - ``view``: called with the stored job to build what ``submit`` and
+      ``status`` return, instead of the stored packet. Use ``fit_packet`` in it
+      to keep the size cap.
     """
 
-    def __init__(self, settings: Optional[Settings] = None, *, inline_worker: bool = True) -> None:
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        *,
+        inline_worker: bool = True,
+        store: Optional[JobStore] = None,
+        runner: Optional[Callable[[JobId], Any]] = None,
+        view: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
+    ) -> None:
         self.settings = settings or Settings.from_env()
         if self.settings.packet_cap < MIN_PACKET_CAP:
             raise ValueError(f"packet_cap must be at least {MIN_PACKET_CAP}, got {self.settings.packet_cap}")
-        self.store = Store(self.settings.db_path)
+        self.store: Any = store if store is not None else Store(self.settings.db_path)
+        self.runner = runner
+        self.view = view
+        self.trace = tracer(self.settings.tracing)
         self.inline_worker = inline_worker
-        self._caller: Optional[ModelCaller] = None
+        self._caller: Optional["ModelCaller"] = None
         self._caller_lock = threading.Lock()
 
     # -- model side -----------------------------------------------------
     @property
-    def caller(self) -> ModelCaller:
+    def caller(self) -> "ModelCaller":
+        from .worker import ModelCaller
+
         with self._caller_lock:
             if self._caller is None:
                 self._caller = ModelCaller(self.settings)
@@ -60,6 +85,8 @@ class OwnersAsk:
     def _execute(self, job: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
         if job is None:
             return None
+        from .worker import fail_job, run_job
+
         try:
             caller = self.caller
         except Exception as exc:  # a bad setting fails the job, never strands it
@@ -67,6 +94,8 @@ class OwnersAsk:
         return run_job(self.store, caller, job)
 
     def _reap(self) -> None:
+        if self.runner is not None:
+            return  # the host's own job system decides when a job is dead
         self.store.reap_stale(self.settings.timeout_s * 2 + 60)
 
     def run(self, job_id: str) -> Optional[dict[str, Any]]:
@@ -110,7 +139,7 @@ class OwnersAsk:
             refusal = f"task_type is {len(task_type)} characters; the cap is {NAME_CAP}."
         elif len(r.model) > NAME_CAP:
             refusal = f"model is {len(r.model)} characters; the cap is {NAME_CAP}."
-        with logfire.span("ownersask submit {task_type}", task_type=task_type, model=r.model):
+        with self.trace.span("ownersask submit {task_type}", task_type=task_type, model=r.model):
             if refusal:
                 tt, mdl, why = task_type[:NAME_CAP], r.model[:NAME_CAP], r.reason[:NAME_CAP]
                 job_id = self.store.add(
@@ -122,15 +151,21 @@ class OwnersAsk:
                     route_reason=why, error=refusal, cap=s.packet_cap,
                 )
                 self.store.finish(job_id, status="refused", packet=packet, error=refusal)
-                return packet
+                job = self.store.get(job_id) if self.view is not None else None
+                return self.view(job) if self.view is not None and job is not None else packet
             job_id = self.store.add(
                 task_type=task_type, ask=ask, context=context, model=r.model, route_reason=r.reason
             )
-        if self.inline_worker:
+        if self.runner is not None:
+            try:
+                self.runner(job_id)
+            except Exception as exc:  # the job is stored: the host can still pick it up
+                log.warning("ownersask: runner did not start job %s: %s", job_id, type(exc).__name__)
+        elif self.inline_worker:
             threading.Thread(target=self._run, args=(job_id,), daemon=True, name=f"ownersask-{job_id}").start()
         return self.status(job_id, wait_s=s.wait_max_s if wait_s is None else wait_s)
 
-    def status(self, job_id: str, *, wait_s: float = 0.0) -> dict[str, Any]:
+    def status(self, job_id: JobId, *, wait_s: float = 0.0) -> dict[str, Any]:
         """Return the job's packet, waiting up to ``wait_s`` (capped) for it to finish."""
         deadline = time.monotonic() + max(0.0, min(wait_s, self.settings.wait_max_s))
         self._reap()  # a job whose worker died must not read as running forever
@@ -138,6 +173,8 @@ class OwnersAsk:
             job = self.store.get(job_id)
             if job is None:
                 raise KeyError(f"no job {job_id!r}")
+            if self.view is not None and (job["status"] in FINAL or time.monotonic() >= deadline):
+                return self.view(job)
             if job["status"] in FINAL:
                 if job["packet"]:
                     return json.loads(job["packet"])
@@ -156,9 +193,9 @@ class OwnersAsk:
                     "route_reason": job["route_reason"],
                     "note": "Still working. Call status(job_id) again later.",
                 }
-            time.sleep(0.1)
+            time.sleep(self.settings.poll_s)
 
-    def rate(self, job_id: str, verdict: Verdict, reason: str = "") -> dict[str, Any]:
+    def rate(self, job_id: JobId, verdict: Verdict, reason: str = "") -> dict[str, Any]:
         """Record the caller's verdict on a result. It feeds the gap report.
 
         The rating is also sent to Logfire as a log inside the job's trace,
@@ -169,7 +206,8 @@ class OwnersAsk:
         job = self.store.get(job_id)
         if job is None:
             raise KeyError(f"no job {job_id!r}")
-        self.store.rate(job_id, verdict, reason[:500])
+        if not self.store.rate(job_id, verdict, reason[:500]):
+            raise KeyError(f"job {job_id!r} cannot be rated")
         attrs = {
             "job_id": job_id,
             "task_type": job["task_type"],
@@ -180,12 +218,12 @@ class OwnersAsk:
             "gen_ai.evaluation.score.value": 1.0 if verdict == "good" else 0.0,
             "gen_ai.evaluation.score.label": verdict,
         }
-        ctx = json.loads(job["trace_ctx"]) if job.get("trace_ctx") else None
+        ctx = json.loads(job["trace_ctx"]) if self.settings.tracing and job.get("trace_ctx") else None
         if ctx:
-            with logfire.attach_context(ctx):
-                logfire.info("ownersask rating {verdict} for {job_id}", **attrs)
+            with self.trace.attach_context(ctx):
+                self.trace.info("ownersask rating {verdict} for {job_id}", **attrs)
         else:
-            logfire.info("ownersask rating {verdict} for {job_id}", **attrs)
+            self.trace.info("ownersask rating {verdict} for {job_id}", **attrs)
         return {"job_id": job_id, "rating": verdict, "gap": gaps.gap_of(self.store.get(job_id) or {})}
 
     def report(self, days: int = 7, now: Optional[float] = None) -> dict[str, Any]:
