@@ -8,8 +8,8 @@ and get back one structured packet that is short enough to read in a glance, say
 sure the worker is, and never acts on anything by itself. Every result can be rated good or poor, and a
 weekly gap report shows which task types and models need a better route.
 
-Python 3.10+. MIT licensed. Built from off-the-shelf parts; the only logic of its own is the routing
-decision and the draft-only gates.
+Python 3.10+. MIT licensed. Built from off-the-shelf parts; the logic of its own is the routing
+decision, the draft-only gates, the packet cap and the gap report.
 
 | Part | Used for |
 |---|---|
@@ -149,8 +149,8 @@ Tools: `ask(task, task_type, context, model)`, `status(job_id, wait_s)`, `rate(j
 
 ## Routing
 
-Each task type maps to a model alias on your proxy. The decision and its reason go into the packet, so the gap
-report can tell a bad route from a bad model.
+Each task type maps to a model alias on your proxy. The decision and its reason go into the packet, so you
+can see why a model was used. The gap report counts by task type and by model, not by route reason.
 
 1. an explicit `model=` override wins (`route_reason: "override"`);
 2. else the route table (`"route table: research"`);
@@ -163,8 +163,8 @@ example `{"research": "mid", "draft_reply": "cheap"}`.
 
 Rate a result `good` or `poor` (with a reason). The report groups the last N days by task type, by model and by
 gap reason: `failed`, `timed_out`, `budget_refused`, `refused`, `no_answer`, `low_confidence`,
-`missing_facts`, `draft_blocked`, `rated_poor`, each with a few example jobs. `report --line` gives one line
-for a brief, and `monday_line()` returns that line on Mondays only (an empty string on other days), for example:
+`missing_facts`, `draft_blocked`, `rated_poor`. A job counts once, under its main reason, and up to five example
+jobs are listed in all. `report --line` gives one line for a brief, and `monday_line()` returns that line on Mondays only (an empty string on other days), for example:
 
 ```
 OwnersAsk, last 7 days: 42 jobs, 6 gaps (rated_poor 3, failed 2, low_confidence 1); weakest task type: research (4/9); spent $0.31
@@ -173,8 +173,9 @@ OwnersAsk, last 7 days: 42 jobs, 6 gaps (rated_poor 3, failed 2, low_confidence 
 ## Logging
 
 The library never configures Logfire; your application does. With no configuration, spans go nowhere. The CLI
-calls `logfire.configure(send_to_logfire="if-token-present", service_name="ownersask")`, so it sends traces
-only when `LOGFIRE_TOKEN` is set. Each job is one span (`ownersask job {task_type} on {model}`) with the job id,
+calls `logfire.configure(send_to_logfire="if-token-present", service_name="ownersask", console=False)`, so it
+sends traces only when Logfire finds a token: `LOGFIRE_TOKEN`, a `.logfire` credentials folder in the working directory or, in
+newer Logfire versions, `LOGFIRE_API_KEY`. Each job is one span (`ownersask job {task_type} on {model}`) with the job id,
 route and outcome; a rating is logged later inside that same trace with `gen_ai.evaluation.*` attributes, so a poor
 rating sits next to the call that earned it. Set `instrument_openai=True` to also trace the raw model calls.
 Used as a library without `logfire.configure()`, Logfire prints a `LogfireNotConfiguredWarning` once; call
@@ -199,7 +200,7 @@ use (for example a bad `OWNERSASK_MODE`) ends the job as `failed` with the reaso
 | `OWNERSASK_ROUTES` | every type → `cheap` | JSON route table |
 | `OWNERSASK_DEFAULT_MODEL` | `cheap` | model for unlisted task types |
 | `OWNERSASK_MODE` | `tools` | instructor mode: `tools` or `json` |
-| `OWNERSASK_TIMEOUT_S` | `120` | per-job model timeout |
+| `OWNERSASK_TIMEOUT_S` | `120` | timeout of one model call; a reply that does not fit the schema is retried once, with its own timeout |
 | `OWNERSASK_WAIT_MAX_S` | `50` | longest a `submit` / `status` call waits |
 | `OWNERSASK_ASK_CAP` | `4000` | longest accepted task text (longer = refused, split it) |
 | `OWNERSASK_CONTEXT_CAP` | `12000` | longest accepted context (longer = refused) |
@@ -229,8 +230,8 @@ oa = OwnersAsk(
 - **The draft-only promise is then yours to keep.** The built-in worker has no tools. If your worker has tools, it
   must record writes instead of running them; OwnersAsk cannot check that for you.
 - `gap_reasons(job)` lists every reason a job counts as a gap (`gap_of` gives the main one),
-  `count_gaps(jobs, group_by=("task_type", "model"))` counts them, and `unrated(jobs)` names finished jobs nobody
-  rated.
+  `count_gaps(jobs, group_by=("task_type", "model"))` counts them, and `unrated(jobs)` names the newest `ok` jobs
+  nobody rated (8 by default).
 
 ## How this differs
 

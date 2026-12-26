@@ -1,1 +1,2 @@
+include SECURITY.md
 recursive-include tests *.py
