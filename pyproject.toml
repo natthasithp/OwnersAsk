@@ -22,7 +22,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    "instructor>=1.6",
+    "instructor>=1.15.3",  # older versions do not retry a bad reply
     "logfire>=3.0",
     "openai>=1.40",
     "pydantic>=2.7",
