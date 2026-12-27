@@ -1,2 +1,2 @@
-include SECURITY.md
+include CHANGELOG.md SECURITY.md
 recursive-include tests *.py

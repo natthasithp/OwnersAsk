@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
-from logfire.testing import capfire  # noqa: F401  (pytest fixture)
 
-os.environ.setdefault("LOGFIRE_IGNORE_NO_CONFIG", "1")
-
-from ownersask import OwnersAsk, Settings  # noqa: E402
+from ownersask import OwnersAsk, Settings
 
 OK_REPLY = {
     "answer": "The invoice total is 1,200 and it is due on the 5th.",
@@ -42,12 +38,6 @@ class FakeLiteLLM(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.script: list[dict[str, Any]] = []
         self.requests: list[dict[str, Any]] = []
-        self.key_info: dict[str, Any] = {
-            "spend": 1.25,
-            "max_budget": 3.0,
-            "budget_duration": "1d",
-            "budget_reset_at": "2030-01-02T00:00:00Z",
-        }
 
     @property
     def url(self) -> str:
@@ -73,20 +63,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_GET(self) -> None:  # noqa: N802
-        self.server.requests.append({"path": self.path, "auth": self.headers.get("Authorization")})
-        if self.path.startswith("/key/info"):
-            self._send(200, {"key": "hashed", "info": self.server.key_info})
-        else:
-            self._send(404, {"error": "not found"})
-
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
         self.server.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-        if self.path == "/key/generate":
-            self._send(200, {"key": "sk-generated-for-test", **body})
-            return
         if not self.path.endswith("/chat/completions"):
             self._send(404, {"error": "not found"})
             return
@@ -97,16 +77,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(step["status"], step.get("body", {"error": {"message": "boom"}}))
             return
         content = step.get("raw") if "raw" in step else json.dumps(step["reply"])
-        message: dict[str, Any] = {"role": "assistant", "content": None}
-        finish = "stop"
-        if body.get("tools"):
-            name = body["tools"][0]["function"]["name"]
-            message["tool_calls"] = [
-                {"id": "call_1", "type": "function", "function": {"name": name, "arguments": content}}
-            ]
-            finish = "tool_calls"
-        else:
-            message["content"] = content
+        message: dict[str, Any] = {"role": "assistant", "content": content}
         self._send(
             200,
             {
@@ -114,7 +85,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": body.get("model"),
-                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
             },
             {"x-litellm-response-cost": str(step.get("cost", "0.0012"))},
@@ -124,7 +95,7 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture
 def fake():
     server = FakeLiteLLM()
-    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
     t.start()
     yield server
     server.shutdown()
@@ -137,8 +108,6 @@ def settings(fake, tmp_path):
         base_url=fake.url,
         api_key="sk-test-worker",
         db_path=str(tmp_path / "jobs.sqlite3"),
-        routes={"answer": "cheap", "research": "mid"},
-        default_model="cheap",
         timeout_s=5.0,
         wait_max_s=10.0,
     )

@@ -29,7 +29,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     packet        TEXT,
     error         TEXT NOT NULL DEFAULT '',
     cost_usd      REAL,
-    trace_ctx     TEXT,
     rating        TEXT,
     rating_reason TEXT,
     rated_at      REAL
@@ -62,7 +61,7 @@ class JobStore(Protocol):
 
     def finish(
         self, job_id: Any, *, status: str, packet: dict[str, Any], error: str = "",
-        cost_usd: Optional[float] = None, trace_ctx: Optional[dict[str, str]] = None,
+        cost_usd: Optional[float] = None,
     ) -> None: ...
 
     def rate(self, job_id: Any, verdict: str, reason: str) -> bool: ...
@@ -116,24 +115,14 @@ class Store:
             row = c.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return dict(row) if row else None
 
-    def claim(self, job_id: Optional[str] = None) -> Optional[dict[str, Any]]:
-        """Atomically move one queued job to running and return it."""
+    def claim(self, job_id: str) -> Optional[dict[str, Any]]:
+        """Atomically move one queued job to running and return it, or None."""
         with self._conn() as c:
-            if job_id is None:
-                row = c.execute(
-                    "SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    return None
-                job_id = row["id"]
             cur = c.execute(
                 "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
                 (time.time(), job_id),
             )
-            if cur.rowcount != 1:
-                return None
-            row = c.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        return dict(row)
+        return self.get(job_id) if cur.rowcount == 1 else None
 
     def finish(
         self,
@@ -143,19 +132,17 @@ class Store:
         packet: dict[str, Any],
         error: str = "",
         cost_usd: Optional[float] = None,
-        trace_ctx: Optional[dict[str, str]] = None,
     ) -> None:
         with self._conn() as c:
             c.execute(
-                "UPDATE jobs SET status = ?, finished_at = ?, packet = ?, error = ?, cost_usd = ?,"
-                " trace_ctx = ? WHERE id = ?",
+                "UPDATE jobs SET status = ?, finished_at = ?, packet = ?, error = ?, cost_usd = ?"
+                " WHERE id = ?",
                 (
                     status,
                     time.time(),
                     json.dumps(packet, ensure_ascii=False, default=str),
                     error,
                     cost_usd,
-                    json.dumps(trace_ctx) if trace_ctx else None,
                     job_id,
                 ),
             )

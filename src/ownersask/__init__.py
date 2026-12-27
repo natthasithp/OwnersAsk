@@ -1,36 +1,31 @@
 """OwnersAsk: hand off whole tasks to a cheaper model and get a capped,
-draft-only packet back."""
+draft-only packet back.
 
-from .budget import KeyBudget, create_key, is_budget_refusal, key_budget
-from .config import Route, Settings, route
+Importing this package needs the standard library only; the model client
+(instructor, openai, pydantic) is loaded with the first job of the built-in worker."""
+
+from .budget import is_budget_text
 from .core import OwnersAsk
-from .gaps import count_gaps, gap_of, gap_reasons, monday_line, report, summary_line, unrated
-from .packet import Draft, WorkerReply, build_packet, cap_packet, fit_packet
+from .gaps import count_gaps, gap_reasons, switched_off, unrated
+from .packet import fit_packet
+from .reader import Reader, Refused, serve
+from .settings import Settings
 from .store import JobStore
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
-    "Draft",
     "JobStore",
-    "KeyBudget",
     "OwnersAsk",
-    "Route",
+    "Reader",
+    "Refused",
     "Settings",
-    "WorkerReply",
     "__version__",
-    "build_packet",
-    "cap_packet",
     "count_gaps",
-    "create_key",
     "fit_packet",
-    "gap_of",
     "gap_reasons",
-    "is_budget_refusal",
-    "key_budget",
-    "monday_line",
-    "report",
-    "route",
-    "summary_line",
+    "is_budget_text",
+    "serve",
+    "switched_off",
     "unrated",
 ]

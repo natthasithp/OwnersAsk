@@ -1,16 +1,15 @@
 # Security
 
-Please report a security problem privately through "Report a vulnerability" on the Security tab of the GitHub
-repository, not in a public issue. A draft that gets executed, or a draft outside `allowed_draft_tools` that reaches
-the packet as a ready-made call, counts as one.
+Please report a security problem privately through "Report a vulnerability" on the Security tab of the GitHub repository, not in a public
+issue. These count as one: text that leaves although `clean` raised or `closed` named the file, a draft that is executed or marked as
+executed, a draft outside `allowed_draft_tools` that reaches the packet, and a packet over its cap.
 
 What to know before you run it:
 
-- The task and its context go to the LiteLLM proxy at `OWNERSASK_BASE_URL`, and from there to the model you route to.
-- The job table keeps every task, context and packet as readable text. It is not encrypted, nothing is deleted from it,
-  and the file gets the default rights of your user account, so other accounts on the machine may be able to read it.
-- Traces go to Logfire only when it is configured with a token. They hold job facts and the reason given with a rating;
-  with `instrument_openai=True` they also hold the raw model calls.
-- `ownersask key` sends the LiteLLM master key only to the proxy, and prints the new worker key on the screen.
-- A packet is written by a model that may have read text from strangers. Treat its answer and drafts as data, and check
-  a draft before you run it.
+- `ownersask` opens one kind of connection: to the LiteLLM proxy at the `base_url` you set, and from there the text goes to the model you
+  name. It starts one program: `git grep`, for `find`.
+- What a model may see is your decision, in `clean`, `closed`, `may_log` and `may_draft`. `find` lists the names of closed files too.
+- The job table keeps every task, context and packet as readable text. It is not encrypted, nothing is deleted from it, and the file gets
+  the default rights of your user account, so other accounts on the machine may be able to read it.
+- A packet is written by a model that may have read text from strangers. Treat its answer and drafts as data, and check a draft before you
+  run it.

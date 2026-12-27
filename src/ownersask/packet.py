@@ -1,20 +1,17 @@
 """The packet: what the worker must return and what the caller gets back.
 
-``WorkerReply`` is the schema the cheap model fills in (validated by
-instructor). ``build_packet`` wraps it with job facts and enforces the hard
-size cap, so the expensive caller never reads more than ``packet_cap``
-characters, whatever the worker wrote.
+``build_packet`` wraps the worker's reply (``worker.WorkerReply``) with job facts
+and enforces the hard size cap, so the expensive caller never reads more than
+``packet_cap`` characters, whatever the worker wrote.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from pydantic import BaseModel, Field
-
-Confidence = Literal["high", "medium", "low"]
-Status = Literal["queued", "running", "ok", "failed", "timed_out", "refused"]
+if TYPE_CHECKING:  # pydantic is loaded with the worker, on first use
+    from .worker import WorkerReply
 
 DRAFT_NOTE = (
     "Drafts were recorded only, never executed. "
@@ -25,35 +22,8 @@ TRUNCATED = "…[truncated]"
 SHRINK_STEPS = (800, 400, 160, 60)
 
 
-class Draft(BaseModel):
-    """A write the worker proposes. It is never executed by OwnersAsk."""
-
-    tool: str = Field(description="Name of the tool the caller would run.")
-    args: dict[str, Any] = Field(default_factory=dict, description="Arguments for that tool.")
-    why: str = Field(default="", description="One line: why this write is needed.")
-
-
-class WorkerReply(BaseModel):
-    """Structured reply the worker model must produce."""
-
-    answer: str = Field(description="The result of the task. Short and complete.")
-    missing_facts: list[str] = Field(
-        default_factory=list,
-        description="Facts you needed but were not given. Empty if none.",
-    )
-    confidence: Confidence = Field(description="Your honest confidence in the answer.")
-    evidence: list[str] = Field(
-        default_factory=list, description="Short pointers to the facts you relied on."
-    )
-    drafts: list[Draft] = Field(
-        default_factory=list,
-        description="Writes you would make. Recorded as drafts only; you cannot act.",
-    )
-    risks: list[str] = Field(default_factory=list, description="Anything the caller should check.")
-
-
 def filter_drafts(
-    reply: WorkerReply, allowed: Optional[frozenset[str]]
+    reply: "WorkerReply", allowed: Optional[frozenset[str]]
 ) -> tuple[list[dict[str, Any]], list[str], int]:
     """Split drafts into kept drafts and risk lines.
 
@@ -93,50 +63,6 @@ def _shrink(p: dict[str, Any], limit: int) -> None:
             d["args"] = {"_truncated": _cut(args, limit)}
 
 
-def cap_packet(p: dict[str, Any], cap: int) -> dict[str, Any]:
-    """Shrink a packet in place until its JSON is at most ``cap`` characters.
-
-    Order: shorten every text field step by step, then drop draft args, then
-    drop drafts, then evidence, then cut the answer to whatever room is left.
-    Job facts (id, status, model, cost) are never dropped.
-    """
-    if _size(p) <= cap:
-        return p
-    p["truncated"] = True
-    for limit in SHRINK_STEPS:
-        _shrink(p, limit)
-        if _size(p) <= cap:
-            return p
-    for d in p.get("drafts") or []:
-        d["args"] = {"_dropped": "too large for the packet cap"}
-    if _size(p) <= cap:
-        return p
-    if p.get("drafts"):
-        p["risks"] = list(p.get("risks") or []) + [f"{len(p['drafts'])} draft(s) dropped by the packet cap"]
-        p["drafts"] = []
-    if _size(p) <= cap:
-        return p
-    p["evidence"] = []
-    p["risks"] = (p.get("risks") or [])[:3]
-    p["missing_facts"] = (p.get("missing_facts") or [])[:3]
-    if _size(p) <= cap:
-        return p
-    answer = p.get("answer") or ""
-    p.update(answer="", risks=[], missing_facts=[], note="", error=_cut(p.get("error") or "", 60))
-    room = cap - _size(p)
-    if room > len(TRUNCATED) + 2:
-        # JSON escaping can make a string longer than its text; step down until it fits.
-        limit = room
-        while limit > len(TRUNCATED):
-            p["answer"] = _cut(answer, limit)
-            if _size(p) <= cap:
-                break
-            limit -= max(1, limit // 10)
-        else:
-            p["answer"] = ""
-    return p
-
-
 def fit_packet(
     p: dict[str, Any],
     cap: int,
@@ -159,14 +85,59 @@ def fit_packet(
     return p
 
 
+def cap_packet(p: dict[str, Any], cap: int) -> dict[str, Any]:
+    """Shrink a packet in place until its JSON is at most ``cap`` characters.
+
+    Order: shorten every text field step by step, then drop draft args, then
+    drop drafts, then evidence, then cut the answer to whatever room is left.
+    Job facts (id, status, model, cost) are never dropped.
+    """
+    if _size(p) <= cap:
+        return p
+    p["truncated"] = True
+    return fit_packet(p, cap, _shrink, (_drop_args, _drop_drafts, _drop_evidence, lambda q: _cut_answer(q, cap)))
+
+
+def _drop_args(p: dict[str, Any]) -> None:
+    for d in p.get("drafts") or []:
+        d["args"] = {"_dropped": "too large for the packet cap"}
+
+
+def _drop_drafts(p: dict[str, Any]) -> None:
+    if p.get("drafts"):
+        p["risks"] = list(p.get("risks") or []) + [f"{len(p['drafts'])} draft(s) dropped by the packet cap"]
+        p["drafts"] = []
+
+
+def _drop_evidence(p: dict[str, Any]) -> None:
+    p["evidence"] = []
+    p["risks"] = (p.get("risks") or [])[:3]
+    p["missing_facts"] = (p.get("missing_facts") or [])[:3]
+
+
+def _cut_answer(p: dict[str, Any], cap: int) -> None:
+    answer = p.get("answer") or ""
+    p.update(answer="", risks=[], missing_facts=[], note="", error=_cut(p.get("error") or "", 60))
+    limit = cap - _size(p)
+    if limit <= len(TRUNCATED) + 2:
+        return
+    # JSON escaping can make a string longer than its text; step down until it fits.
+    while limit > len(TRUNCATED):
+        p["answer"] = _cut(answer, limit)
+        if _size(p) <= cap:
+            return
+        limit -= max(1, limit // 10)
+    p["answer"] = ""
+
+
 def build_packet(
     *,
-    job_id: str,
+    job_id: Any,
     status: str,
     task_type: str,
     model: str,
     route_reason: str,
-    reply: Optional[WorkerReply] = None,
+    reply: Optional["WorkerReply"] = None,
     allowed_draft_tools: Optional[frozenset[str]] = None,
     cost_usd: Optional[float] = None,
     elapsed_s: Optional[float] = None,

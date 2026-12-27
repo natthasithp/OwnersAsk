@@ -11,9 +11,9 @@ import time
 
 import pytest
 
-from ownersask import (
-    OwnersAsk, Settings, WorkerReply, build_packet, count_gaps, fit_packet, gap_of, gap_reasons, unrated,
-)
+from ownersask import OwnersAsk, Settings, count_gaps, fit_packet, gap_reasons, switched_off, unrated
+from ownersask.packet import build_packet
+from ownersask.worker import WorkerReply
 
 
 class MemoryStore:
@@ -34,7 +34,7 @@ class MemoryStore:
         job = self.jobs.get(job_id)
         return dict(job) if job else None
 
-    def finish(self, job_id, *, status, packet, error="", cost_usd=None, trace_ctx=None):
+    def finish(self, job_id, *, status, packet, error="", cost_usd=None):
         self.jobs[job_id].update(status=status, packet=packet, error=error, cost_usd=cost_usd)
 
     def rate(self, job_id, verdict, reason):
@@ -55,7 +55,7 @@ def host(**kw):
     store = MemoryStore()
     args = dict(store=store, view=view, runner=lambda job_id: None)
     args.update(kw)
-    return store, OwnersAsk(Settings(tracing=False, poll_s=0.01, db_path="/nonexistent/never.sqlite3"), **args)
+    return store, OwnersAsk(Settings(poll_s=0.01, db_path="/nonexistent/never.sqlite3"), **args)
 
 
 def test_runner_gets_the_id_and_view_shapes_the_answer():
@@ -91,17 +91,17 @@ def test_rating_a_job_the_store_refuses():
     with pytest.raises(KeyError):
         oa.rate(1, "good")
     store.finish(1, status="ok", packet={"answer": "a", "confidence": "high"})
-    assert oa.rate(1, "poor", "wrong")["gap"] == "rated_poor"
+    assert oa.rate(1, "poor", "wrong")["rating"] == "poor"
 
 
 def test_builtin_worker_still_runs_with_a_host_store(settings, fake):
     store = MemoryStore()
-    p = OwnersAsk(settings, store=_with_worker(store)).submit("q", wait_s=10)
+    p = OwnersAsk(settings, store=_with_worker(store)).submit("q", model="m", wait_s=10)
     assert p["status"] == "ok" and store.jobs[1]["status"] == "ok"
 
 
 def _with_worker(store):
-    def claim(job_id=None):
+    def claim(job_id):
         store.jobs[job_id]["status"] = "running"
         return dict(store.jobs[job_id])
     store.claim, store.reap_stale = claim, lambda s: 0
@@ -109,7 +109,7 @@ def _with_worker(store):
     return store
 
 
-def test_a_host_with_its_own_worker_never_loads_logfire_or_the_model_client():
+def test_a_host_with_its_own_worker_never_loads_the_model_client():
     code = (
         "import sys\n"
         "from ownersask import OwnersAsk, Settings\n"
@@ -117,22 +117,12 @@ def test_a_host_with_its_own_worker_never_loads_logfire_or_the_model_client():
         "    def add(self, **k): return 1\n"
         "    def get(self, i): return {'id': 1, 'status': 'ok', 'task_type': 'x', 'model': 'm', 'packet': None}\n"
         "    def rate(self, *a): return True\n"
-        "oa = OwnersAsk(Settings(tracing=False), store=S(), runner=print, view=dict)\n"
+        "oa = OwnersAsk(Settings(), store=S(), runner=print, view=dict)\n"
         "oa.submit('q'); oa.rate(1, 'good')\n"
-        "print([m for m in ('logfire', 'instructor', 'openai') if m in sys.modules])\n"
+        "print([m for m in ('pydantic', 'instructor', 'openai') if m in sys.modules])\n"
     )
-    import os
-    env = dict(os.environ, PYDANTIC_DISABLE_PLUGINS="logfire-plugin")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip().endswith("[]"), out.stdout
-
-
-def test_tracing_off_with_the_builtin_worker(settings, fake):
-    settings.tracing = False
-    oa = OwnersAsk(settings)
-    p = oa.submit("q", wait_s=10)
-    assert p["status"] == "ok"
-    assert oa.rate(p["job_id"], "good")["rating"] == "good"
 
 
 def test_fit_packet_holds_the_cap_for_any_shape():
@@ -160,10 +150,9 @@ def _job(i, status="ok", rating=None, error="", **packet):
             "channel": "a" if i % 2 else "b", "packet": {"answer": "yes", "confidence": "high", **packet}}
 
 
-def test_every_reason_is_listed_and_the_main_one_is_unchanged():
+def test_every_reason_is_listed():
     j = _job(1, rating="poor", confidence="low", missing_facts=["date"], drafts_blocked=1)
     assert gap_reasons(j) == ["low_confidence", "missing_facts", "draft_blocked", "rated_poor"]
-    assert gap_of(j) == "rated_poor"
     assert gap_reasons(_job(1)) == [] and gap_reasons(_job(1, status="running", rating="poor")) == []
     failed = {"id": 1, "status": "failed", "packet": build_packet(
         job_id="1", status="failed", task_type="answer", model="m", route_reason="r", error="x")}
@@ -189,13 +178,17 @@ def test_worker_reply_has_no_way_to_mark_a_draft_as_executed():
 
 
 def test_a_refused_ask_also_goes_through_the_view(tmp_path):
-    oa = OwnersAsk(Settings(db_path=str(tmp_path / "j.db"), tracing=False), runner=lambda _id: None,
+    oa = OwnersAsk(Settings(db_path=str(tmp_path / "j.db")), runner=lambda _id: None,
                    view=lambda job: {"mine": job["status"], "why": job["error"]})
     assert oa.submit(" ") == {"mine": "refused", "why": "empty ask"}
 
 
-def test_tracing_off_wins_over_instrument_openai(monkeypatch):
-    from ownersask import worker
 
-    monkeypatch.setattr(worker, "tracer", lambda _on: pytest.fail("tracing was turned on"))
-    worker.ModelCaller(Settings(tracing=False, instrument_openai=True))
+
+def test_three_poor_of_the_last_ten_switch_a_kind_off_and_good_ones_bring_it_back():
+    jobs = [{"task_type": "log", "rating": "poor", "created_at": i} for i in range(3)]
+    other = [{"task_type": "find", "rating": "poor", "created_at": 1}, {"task_type": "find", "rating": None}]
+    assert switched_off(jobs + other) == {"log"}
+    assert switched_off(jobs[:2]) == set() and switched_off(jobs[:2], poor_stop=2) == {"log"}
+    good = [{"task_type": "log", "rating": "good", "created_at": 9 + i} for i in range(10)]
+    assert switched_off(good + jobs) == set()

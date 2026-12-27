@@ -1,4 +1,4 @@
-"""Unit tests that need no server: routing, packet cap, budget detection, gaps."""
+"""Unit tests that need no server: packet cap, budget detection, gaps."""
 
 from __future__ import annotations
 
@@ -9,18 +9,10 @@ import httpx
 import openai
 import pytest
 
-from ownersask import Draft, WorkerReply, build_packet, cap_packet, route
+from ownersask import gap_reasons, is_budget_text
 from ownersask.budget import is_budget_refusal
-from ownersask.gaps import gap_of, summary_line, report
-
-
-def test_route_order():
-    routes = {"answer": "small"}
-    r = route("answer", routes, "dflt")
-    assert (r.model, r.reason) == ("small", "route table: answer")
-    assert route("answer", routes, "dflt", "big").reason == "override"
-    r = route("other", routes, "dflt")
-    assert r.model == "dflt" and "no route" in r.reason
+from ownersask.packet import build_packet, cap_packet
+from ownersask.worker import Draft, WorkerReply
 
 
 def _size(p):
@@ -93,6 +85,7 @@ def test_non_budget_errors_not_refusal():
     assert not is_budget_refusal(_status_error(429, {"error": {"message": "rate limited", "type": "rate"}}))
     assert not is_budget_refusal(_status_error(500, {"error": {"message": "budget_exceeded"}}))
     assert not is_budget_refusal(ValueError("budget_exceeded"))
+    assert not is_budget_text("ExceededBudget: User over budget")  # a user's limit, not the key's
 
 
 def _job(status="ok", **packet):
@@ -103,17 +96,13 @@ def _job(status="ok", **packet):
 
 
 def test_gap_reasons():
-    assert gap_of(_job()) is None
-    assert gap_of(_job(answer="")) == "no_answer"
-    assert gap_of(_job(answer="", drafts=[{"tool": "t"}])) is None
-    assert gap_of(_job(confidence="low")) == "low_confidence"
-    assert gap_of(_job(missing_facts=["date"])) == "missing_facts"
-    assert gap_of(_job(drafts_blocked=1)) == "draft_blocked"
-    assert gap_of(_job("failed")) == "failed"
-    assert gap_of(dict(_job("refused"), error="daily budget exceeded")) == "budget_refused"
-    assert gap_of(dict(_job(), rating="poor")) == "rated_poor"
-    assert gap_of(_job("running")) is None
-
-
-def test_summary_line_empty_when_no_jobs():
-    assert summary_line(report([])) == ""
+    assert gap_reasons(_job()) == []
+    assert gap_reasons(_job(answer="")) == ["no_answer"]
+    assert gap_reasons(_job(answer="", drafts=[{"tool": "t"}])) == []
+    assert gap_reasons(_job(confidence="low")) == ["low_confidence"]
+    assert gap_reasons(_job(missing_facts=["date"])) == ["missing_facts"]
+    assert gap_reasons(_job(drafts_blocked=1)) == ["draft_blocked"]
+    assert gap_reasons(_job("failed")) == ["failed"]
+    assert gap_reasons(dict(_job("refused"), error="daily budget exceeded")) == ["budget_refused"]
+    assert gap_reasons(dict(_job(), rating="poor")) == ["rated_poor"]
+    assert gap_reasons(_job("running")) == []
