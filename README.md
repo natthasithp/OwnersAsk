@@ -1,18 +1,17 @@
 # OwnersAsk
 
-Hands a whole task to a cheaper model and gives back one small, capped, draft-only packet.
+OwnersAsk delegates a complete task to a lower-cost model and returns one size-capped, draft-only result packet.
 
-Reading a long log, finding the right file or preparing a reply uses up an expensive agent's context. OwnersAsk gives that work to
-another worker. The packet that comes back holds the answer, the facts that are missing and how sure the worker is. Writes come back as
-drafts. You rate the answers.
+Tasks such as reading a long log, locating a file or preparing a reply consume the context of an expensive agent. OwnersAsk transfers such a task to a separate worker and
+returns only the result: the answer, missing facts and a confidence level. Write operations are returned as drafts and are not executed.
 
-Our own system uses it in two ways:
+## Features
 
-- **A job for an agent on our server.** The assistant in our chat app hands over an order. An agent with tools does the work, records what
-  it wants to send or book as drafts, and the assistant gets one packet of at most 3,500 characters. That is a few jobs on most days.
-  The queue, the job table and the agent are ours; waiting, rating, the size cap and the weekly count of poor answers are this package.
-- **A cheap model that reads first.** The `Reader` class sends text to a free model. Most of these calls read release notes of the tools
-  we run. The `log` and `find` commands are used now and then.
+- Result packet with a hard size limit and a fixed order of truncation
+- Built-in worker without tools, based on a LiteLLM proxy, with a list of fallback models
+- Interface for custom workers with their own job store and queue
+- `Reader` command for logs, file search and drafts, with a mandatory cleaning function and path rules for content that must not leave the machine
+- Ratings per job, and automatic deactivation of task types with poor ratings
 
 ## Install
 
@@ -23,7 +22,7 @@ pip install ownersask
 Python 3.10 or newer. The built-in worker needs a [LiteLLM proxy](https://docs.litellm.ai/). `import ownersask` loads only the standard
 library; the model client ([instructor](https://python.useinstructor.com/), openai, pydantic) is loaded with the first job.
 
-## Example
+## Quick start
 
 ```python
 from ownersask import OwnersAsk, Settings
@@ -56,9 +55,9 @@ The packet:
   answer is cut last. Job facts are never dropped. `truncated` says that something was cut.
 - The built-in worker has no tools. A write it wants comes back in `drafts` with `executed: false`, and you run it through your own checks.
 
-### A cheap model reads first
+### Reading with a low-cost model: `Reader`
 
-A `Reader` is a small command for your agent. Save this as `read.py`:
+A `Reader` is a command that an agent calls to read files through a low-cost model. Example `read.py`:
 
 ```python
 #!/usr/bin/env python3
@@ -92,7 +91,7 @@ sys.exit(reader.main(sys.argv[1:]))
 - `call` may cross a process border: `Reader` runs where the files are, `serve` where the key is. Request and answer are plain JSON.
 - Exit codes: 0 = packet, 2 = refused, 4 = no model answered.
 
-### Your own agent does the work
+### Custom workers
 
 ```python
 from ownersask import OwnersAsk, Settings, fit_packet
@@ -105,17 +104,17 @@ oa = OwnersAsk(
 )
 ```
 
-Your worker moves the job to `ok`, `failed`, `timed_out` or `refused`. If `runner` raises, the job stays queued.
+The worker sets the job to `ok`, `failed`, `timed_out` or `refused`. If `runner` raises, the job stays queued.
 
 | Function | What it does |
 |---|---|
 | `fit_packet(packet, cap, shrink, drops)` | keeps a size cap on a packet of your own shape |
 | `gap_reasons(job)` | why a job went badly: `failed`, `timed_out`, `budget_refused`, `refused`, `no_answer`, `low_confidence`, `missing_facts`, `draft_blocked`, `rated_poor` |
 | `count_gaps(jobs, group_by=("task_type", "model"))` | counts these reasons, for example once a week |
-| `unrated(jobs)` | the newest `ok` jobs nobody rated, 8 by default |
+| `unrated(jobs)` | the newest `ok` jobs without a rating, 8 by default |
 | `switched_off(jobs)` | the kinds with too many poor ratings |
 
-## Settings
+## Configuration
 
 | `Settings(...)` | Default | Meaning |
 |---|---|---|
@@ -132,46 +131,55 @@ Your worker moves the job to `ok`, `failed`, `timed_out` or `refused`. If `runne
 A spending limit belongs in LiteLLM: give the worker a virtual key with `max_budget` and `budget_duration: "1d"`. Over budget, the proxy
 refuses and the packet says `refused`.
 
-## Limits
+## Limitations
 
-- **With your own agent, draft-only is your job.** If your worker has tools, it must record writes instead of running them. OwnersAsk
-  cannot check that.
-- OwnersAsk never times out a job that your own runner owns.
-- **Reading logs cheaply saves little.** We measured a week of our own agent sessions. The test and deploy logs that may leave were 0.14 % of
-  the agent's use, so the most it can save is 0.06 %. Use it for big logs.
-- **A rating in a turn of its own costs more than it is worth**, because the agent reads its whole context again. Put the `rate` command
-  inside your next command. The packet says so each time.
-- What does save is the second way: a task of 20 tool calls costs the caller one packet.
+- **With a custom worker, draft-only behavior is the responsibility of the worker.** A worker with tools must record writes instead of executing them.
+  OwnersAsk cannot verify this.
+- Jobs owned by a custom runner are never timed out by OwnersAsk.
+- **Delegated log reading saves little.** In one week of agent sessions on the maintainer's system, the test and deploy logs eligible for delegation
+  accounted for 0.14 % of the agent's usage, which limits the saving to 0.06 %. The function is intended for large logs.
+- **A rating submitted in a separate turn costs more than it saves**, because the agent processes its entire context again. The `rate` command should be
+  part of the next command; every packet contains this instruction.
+- The main saving comes from delegating whole tasks: a task of 20 tool calls costs the caller one packet.
+
+## Production use
+
+The package is used on the maintainer's production system in two configurations:
+
+| Configuration | Use | Provided by the package | Provided by the system |
+|---|---|---|---|
+| custom worker | a chat assistant delegates a task to an agent with tools; the result is a packet of at most 3,500 characters; a few jobs on most days | waiting, rating, size limit, weekly count of poor answers | queue, job table, agent |
+| `Reader` | text is sent to a free model, mainly release notes of deployed tools; `log` and `find` are used occasionally | `Reader` | cleaning function, path rules |
 
 ## Removed since 0.2
 
-0.3 holds only the code we run. Gone: the `ownersask` command and the MCP server, the route table (name the model, or a list of them),
+0.3 is reduced to the functions in production use. Removed: the `ownersask` command and the MCP server, the route table (name the model, or a list of them),
 settings from `OWNERSASK_*` variables, Logfire tracing, creating and reading LiteLLM keys, the tool-call mode (replies are JSON), `report`
-and `monday_line` (use `count_gaps`), and the separate queue worker. `pip install "ownersask==0.2.0"` still has them. A job table of 0.2
+and `monday_line` (use `count_gaps`), and the separate queue worker. They remain available in 0.2.0 (`pip install "ownersask==0.2.0"`). A job table of 0.2
 keeps working.
 
 ## Releases
 
-A new version is published as a trial first, with a number that ends in `rc1`. pip gives you a trial only when you ask for it, by that exact number or
-with `--pre`. We run the trial on our own server. If nothing breaks, the same code is published as the real version. If something does, we fix it and
-publish the next trial. We started this on 29 December 2026; 0.3.0 came out before that.
+Every version is first published as a release candidate, numbered `rc1` and upwards. pip installs a candidate only if the exact version or `--pre` is
+specified. The candidate is deployed on the maintainer's production system. If no fault occurs, the same code is published as the final version; otherwise a
+corrected candidate follows. This procedure has been in effect since 29 December 2026; 0.3.0 was released before it.
 
-What changed in each version is in the [CHANGELOG](https://github.com/natthasithp/OwnersAsk/blob/main/CHANGELOG.md).
+Changes per version are listed in the [CHANGELOG](https://github.com/natthasithp/OwnersAsk/blob/main/CHANGELOG.md).
 
 ## The Owners packages
 
 Each one installs and works on its own.
 
-- [OwnersAsk](https://github.com/natthasithp/OwnersAsk): hands a whole task to a cheaper model and returns one small packet
-- [OwnersEdit](https://github.com/natthasithp/OwnersEdit): picks which past edits the next AI draft may see
-- [OwnersFix](https://github.com/natthasithp/OwnersFix): checks a fix an AI made by itself before it goes in
-- [OwnersMask](https://github.com/natthasithp/OwnersMask): turns a database dump into a copy with made-up people in it
-- [OwnersNumbers](https://github.com/natthasithp/OwnersNumbers): checks that every figure in a text stands in its sources
-- [OwnersRead](https://github.com/natthasithp/OwnersRead): turns books and documents into checked, searchable notes
-- [OwnersSecret](https://github.com/natthasithp/OwnersSecret): hides secret values in what an AI coding agent reads back
-- [OwnersTrace](https://github.com/natthasithp/OwnersTrace): counts the library functions your tests really call
-- [OwnersUpdate](https://github.com/natthasithp/OwnersUpdate): updates a Docker Compose service, and rolls it back with its data when the check fails
-- [OwnersWord](https://github.com/natthasithp/OwnersWord): lets an AI agent act only on an order the owner typed
+- [OwnersAsk](https://github.com/natthasithp/OwnersAsk): delegates a task to a lower-cost model and returns one size-capped, draft-only packet
+- [OwnersEdit](https://github.com/natthasithp/OwnersEdit): selects which past edits the next AI draft may use, separated by recipient
+- [OwnersFix](https://github.com/natthasithp/OwnersFix): checks a fix generated by an AI agent for weakened tests and protected paths before it is merged
+- [OwnersMask](https://github.com/natthasithp/OwnersMask): replaces personal data in PostgreSQL and MariaDB dumps with consistent synthetic values
+- [OwnersNumbers](https://github.com/natthasithp/OwnersNumbers): verifies that every figure in a text occurs in its sources
+- [OwnersRead](https://github.com/natthasithp/OwnersRead): converts books and documents into source-checked, searchable notes
+- [OwnersSecret](https://github.com/natthasithp/OwnersSecret): masks secret values in the tool output of an AI coding agent
+- [OwnersTrace](https://github.com/natthasithp/OwnersTrace): counts the library functions that a test run executes
+- [OwnersUpdate](https://github.com/natthasithp/OwnersUpdate): updates a Docker Compose service and restores version and data when a check fails
+- [OwnersWord](https://github.com/natthasithp/OwnersWord): permits agent actions only on an order typed by the owner
 
 MIT licensed.
 
